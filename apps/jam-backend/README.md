@@ -8,7 +8,8 @@ The application entrypoint is the `src/index.js` file. It is bundled with [esbui
 > [!IMPORTANT]  
 > Required to succeed
 >
-> - @cartesi/cli@2.0.0-alpha.29 or above
+> - @cartesi/cli@2.0.0-alpha.35 or above
+> - @cartesi/viem@2.0.0-alpha.31 (portal / InputBox addresses)
 > - Docker
 > - Foundry [reference to install](https://book.getfoundry.sh/getting-started/installation)
 

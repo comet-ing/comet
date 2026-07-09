@@ -105,7 +105,7 @@ export default class Jam {
         );
     };
 
-    static updateCreatorsBalance = async (jamID, fromAddress, wallet) => {
+    static updateCreatorsBalance = (jamID, fromAddress, etherWallet) => {
         const jam = Jam.getJamByID(jamID);
         const totalParticipants = jam.submittedAddresses.size;
         const amountPerParticipant =
@@ -113,11 +113,7 @@ export default class Jam {
         console.log(`Distributing mint proceeds for jam ${jamID}.`);
         for (const toAddress of jam.submittedAddresses) {
             try {
-                await wallet.transferEther(
-                    fromAddress,
-                    toAddress,
-                    amountPerParticipant,
-                );
+                etherWallet.transfer(fromAddress, toAddress, amountPerParticipant);
             } catch (error) {
                 console.error(
                     `Failed to transfer mint proceeds for jam ${jamID}: ${error.message}`,

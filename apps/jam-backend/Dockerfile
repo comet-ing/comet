@@ -27,7 +27,7 @@ EOF
 FROM --platform=$BUILDPLATFORM node:22.14.0-bookworm AS build-stage
 
 WORKDIR /opt/cartesi/dapp
-COPY package.json yarn.lock ./
+COPY package.json ./
 RUN yarn install
 COPY . .
 RUN yarn build

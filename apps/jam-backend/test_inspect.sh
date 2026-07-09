@@ -2,7 +2,7 @@
 
 # Configuration
 ROLLUP_HOST="http://localhost:6751"
-DAPP_ADDRESS="0x4266d35892aac2b0601b82dbdabc93db38ebff2d"
+DAPP_ADDRESS="0x06bdc4771664bc0cb4acaea081c0bf0048d2e9a5"
 ITERATIONS=5  # Number of times each browser will run through all endpoints
 NUM_BROWSERS=4  # Number of simulated browsers
 
