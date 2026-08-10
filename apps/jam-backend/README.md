@@ -1,55 +1,84 @@
 # JAM-BACKEND
 
-This is backend for Comet dApp powered by Cartesi written in JavaScript. It uses node to execute the backend application.
-The application entrypoint is the `src/index.js` file. It is bundled with [esbuild](https://esbuild.github.io), but any bundler can be used.
+Comet dApp backend for Cartesi Rollups. It runs Node.js inside the Cartesi Machine with:
 
-## Steps to run the node locally (Using Cartesi/cli for node-v2)
+- `@deroll/cmio` — native rollup I/O (advance / inspect / vouchers)
+- `@riseandshaheen/libcma` — proveable Ether ledger on the accounts drive (`/dev/pmem1`), ready for contracts v3 emergency withdrawal
 
-> [!IMPORTANT]  
-> Required to succeed
->
-> - @cartesi/cli@2.0.0-alpha.35 or above
-> - @cartesi/viem@2.0.0-alpha.31 (portal / InputBox addresses)
-> - Docker
-> - Foundry [reference to install](https://book.getfoundry.sh/getting-started/installation)
+Jam application state stays in memory (`JamManager`). Ether balances are stored on the accounts drive; ERC-20 payment balances use an in-app wallet (libcma Phase 1 is Ether-only).
 
-1. cd in project backend directory and install node packages
+Entrypoint: `src/index.js` (bundled with [esbuild](https://esbuild.github.io); native packages kept external).
 
+## Stack
+
+| Package | Role |
+| ------- | ---- |
+| `@riseandshaheen/libcma@0.1.0-alpha.0` | Ether ledger on `/dev/pmem1` (emergency withdrawal) |
+| `@deroll/cmio` | Rollup advance/inspect loop + voucher emission |
+| `@cartesi/viem` | Portal contract addresses |
+| In-app `Erc20Wallet` | ERC-20 deposits, mints, withdrawals |
+
+Optional ERC-20 payment token:
+
+```sh
+PAYMENT_TOKEN_ADDRESS=0x...   # accepted ERC-20 for deposits/mints/withdrawals
+PAYMENT_TOKEN_DECIMALS=18      # optional, default 18
 ```
+
+## Machine / withdrawal config
+
+`cartesi.toml` defines the root drive (Docker image) and a 4 MiB raw **accounts** drive for libcma. `[withdrawal.config]` enables foreclosure / emergency withdrawal (guardian + accounts-drive layout + `withdrawal_output_builder`).
+
+For Ether recovery on local Anvil, deploy `devnet/contracts/EtherWithdrawalOutputBuilder.sol` and set its address as `withdrawal_output_builder` (the address-book `TestUsdWithdrawalOutputBuilder` pays TestToken, not ETH). Recompute `accounts_drive_start_index` after `cartesi build` if the flash-drive layout changes.
+
+## Steps to run the node locally (Cartesi CLI / node v2)
+
+> [!IMPORTANT]
+> Required
+>
+> - `@cartesi/cli` ≥ `2.0.0-alpha.35`
+> - Docker
+> - Foundry ([install](https://book.getfoundry.sh/getting-started/installation))
+> - A local checkout of [libcma-binding-node](https://github.com/riseandshaheen/libcma-binding-node) (or equivalent) for the riscv64 image build
+
+1. Install packages
+
+```sh
 yarn install
 ```
 
-2. Run cartesi build
+2. Stage libcma sources into `vendor/` (required before `cartesi build`)
 
+```sh
+# either place libcma-binding-node next to the comet repo, or:
+export LIBCMA_BINDING_NODE=/path/to/libcma-binding-node
+./scripts/vendor-libcma.sh
 ```
+
+3. Build the machine image
+
+```sh
 cartesi build
 ```
 
-3. Run the Application (for devnet the default options are fine)
+4. Run the app (devnet defaults are fine)
 
-```
+```sh
 cartesi run
 ```
 
-4. Check on the application address provided in the terminal by the previous step and fill the [.env.devnet](./env.devnet) file with the appropriate information.
+5. Copy the application address from the logs into `.env.devnet`.
 
-5. Build the contract assets we use (ERC1155 contract).
+6. Build and deploy the ERC1155 contract used for mint vouchers
 
-```
+```sh
 yarn build:contracts
-```
-
-6. deploy the ERC1155 contract we use and notify the deployed DApp about it. (Check the docker logs in rollups-node)
-
-```
 yarn deploy:devnet:contract
 ```
 
-6.1 You can use the address printed for ERC1155 as it is necessary to include the [UI](../jam-ui/) environment variables. In case you clean-up your screen a deployment information is saved under `contracts/deployments`.
+The printed ERC1155 address is needed by [jam-ui](../jam-ui/) env vars; a copy is also saved under `contracts/deployments`.
 
-7. The environment is now set, proceed for app inputs. Some input actions with json examples are given below for illustration purposes as they need to be encoded and sent through contracts.
-
-You can use both the `./test_comet_jam.sh` and `test_inspect.sh` to automatically Create/Contribute/Mint a JAM. Also you can check the data by using making inspect calls to the node. Just update the **application address** inside the scripts in case it does not matches.
+7. Send inputs (examples below). Helper scripts: `./test_comet_jam.sh`, `./test_inspect.sh` — update the **application address** if it changed.
 
 ### Creating a Jam
 
@@ -63,62 +92,57 @@ You can use both the `./test_comet_jam.sh` and `test_inspect.sh` to automaticall
 {"action": "jam.append", "jamID": 0, "entry" : "Skies are blue"}
 ```
 
-### Create voucher to mint a Jam
+### Create voucher to mint a Jam (Ether)
 
-Open Explorer to send this input. It's an EtherDeposit function with an arbitrary payload. Select dapp address, ether amount to mint the jam and provide hex encoded extra data. Example below string:
+EtherPortal deposit with hex-encoded exec payload:
 
 ```
 {"action":"jam.mint", "jamID":1}
 ```
 
-Note: You'll have to convert the above JSON to hex format before submitting.
-
 ### Withdraw ether from the rollup application
 
-Accepts ether amount in wei format
+Amount in wei:
 
 ```
 {"action":"eth.withdraw", "amount":"2000000000000000000"}
 ```
 
-### Using a Rest Client API (e.g Thunder Client)
+### Deposit ERC-20 tokens
 
-The http method should be `POST` and the the way to inspect is the path as body text content. The returns are always hex values, so probably you want to use the [UI](../jam-ui/)
+Configure the accepted token with `PAYMENT_TOKEN_ADDRESS` or:
 
-The inspect format is as follow.
+```
+{"action":"jam.setPaymentToken", "address":"0x..."}
+```
+
+### Mint a Comet with ERC-20
+
+ERC20Portal deposit with the same `jam.mint` exec payload (token must match the configured payment token).
+
+### Withdraw ERC-20
+
+Amount in token smallest units (`PAYMENT_TOKEN_DECIMALS`, default 18):
+
+```
+{"action":"erc20.withdraw", "amount":"3000000000000000000"}
+```
+
+### Inspect routes
+
+Use `POST` with the path as the body (returns are hex-encoded). Base URL shape:
 
 `http://127.0.0.1:8080/inspect/<application_address>`
 
-// Get a jam by ID
-
-```
-jams/<input-jamID-here>
-```
-
-// Get all open jams
-
-> body -> openjams
-
-// Get all closed jams
-
-> body -> closedjams
-
-// Get all jams
-
-> body -> jams
-
-// Get jams by user address
-
-> body -> user/<input-address-here>
-
-// Get all jam statistics
-
-> body -> jamstats
-
-// Get the next jam ID (useful for knowing the current jam count)
-
-> body -> nextjamid
-
-// Get the currently configured NFT (ERC1155) contract address
-
-> body -> nftaddress
+| Body | Meaning |
+| ---- | ------- |
+| `jams/<id>` | Jam by ID |
+| `openjams` / `closedjams` / `alljams` | Jam lists |
+| `user/<address>` | Jams by creator / participant |
+| `balance/<address>` | Ether balance (wei string) |
+| `erc20balance/<token>/<user>` | ERC-20 balance |
+| `paymenttoken` | Configured payment token |
+| `jamstats` | Mint stats / scores |
+| `nftaddress` | Configured ERC1155 |
+| `nextjamid` | Next jam id |
+| `health` | Backend / portal / payment-token smoke |

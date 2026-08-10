@@ -4,7 +4,9 @@
     "description": "JS DApp",
     "private": "true",
     "dependencies": {
-        "@cartesi/viem": "2.0.0-alpha.31",
+        "@cartesi/viem": "^2.0.0-alpha.31",
+        "@deroll/cmio": "0.2.0-alpha.2",
+        "@riseandshaheen/libcma": "0.1.0-alpha.0",
         "viem": "^2"
     },
     "devDependencies": {
@@ -15,8 +17,8 @@
     },
     "scripts": {
         "clean": "yarn clean:forge",
-        "start": "ROLLUP_HTTP_SERVER_URL=\"http://127.0.0.1:5004\" node src/index.js",
-        "build": "esbuild ./src/index.js --bundle --outfile=dist/index.js --platform=node --target=node20",
+        "start": "LIBCMA_BACKEND=memory node src/index.js",
+        "build": "esbuild ./src/index.js --bundle --outfile=dist/index.js --platform=node --target=node20 --external:@deroll/cmio --external:@riseandshaheen/libcma --external:node-gyp-build",
         "clean:deployments": "rm -rf contracts/deployments",
         "clean:forge": "forge clean",
         "build:contracts": "forge soldeer install && forge build contracts/src",

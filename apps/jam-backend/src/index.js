@@ -1,345 +1,448 @@
-import { etherPortalAddress } from "@cartesi/viem/abi";
+import { Rollup } from "@deroll/cmio";
+import { LedgerError } from "@riseandshaheen/libcma";
 import {
     encodeFunctionData,
     getAddress,
     hexToString,
     parseEther,
+    parseUnits,
     slice,
     stringToHex,
 } from "viem";
-import { EtherWallet, voucherWithPaddedValue } from "./EtherWallet.js";
+import { Erc20Wallet } from "./Erc20Wallet.js";
 import Jam from "./JamManager.js";
-import { createRollupOutputs, runFinishLoop } from "./rollupServer.js";
+import { flushAccountsDrive, openEtherLedger } from "./ledger.js";
+import { loadPortalAddresses, matchPortal } from "./portals.js";
 
 import nftContractAbi from "./SimpleERC1155ABI.js";
 
-const outputs = createRollupOutputs();
-
-const etherPortal = getAddress(
-    process.env.ETHER_PORTAL_ADDRESS ?? etherPortalAddress,
-);
+const portals = loadPortalAddresses();
+const ledger = openEtherLedger();
+const erc20Wallet = new Erc20Wallet();
 
 /** Set by jam.setNFTAddress input. */
 let nftErc1155Address = "";
 
-const wallet = new EtherWallet();
+/**
+ * Accepted ERC-20 token for deposits, mints, and withdrawals.
+ * Override via PAYMENT_TOKEN_ADDRESS env or jam.setPaymentToken input.
+ */
+let paymentTokenAddress = process.env.PAYMENT_TOKEN_ADDRESS
+    ? getAddress(process.env.PAYMENT_TOKEN_ADDRESS)
+    : "";
 
-const errorMessage = (error) =>
-    error instanceof Error ? error.message : String(error);
+const paymentTokenDecimals = Number(process.env.PAYMENT_TOKEN_DECIMALS ?? 18);
 
-async function handleEtherDeposit({ payload }) {
-    console.log("Received ether deposit request.");
-    try {
-        wallet.creditEtherDeposit(payload);
-        console.log("Ether deposit processed successfully.");
-    } catch (error) {
-        console.error(`Ether deposit failed: ${errorMessage(error)}`);
-        return "reject";
-    }
-
-    const depositor = getAddress(slice(payload, 0, 20));
-
-    if (payload.length <= 53 * 2) {
-        return "accept";
-    }
-
-    let etherDepositExecJSON;
-    try {
-        etherDepositExecJSON = JSON.parse(hexToString(slice(payload, 52)));
-    } catch (error) {
-        console.warn(
-            "Invalid ether deposit execution payload; treating as simple deposit.",
-        );
-        return "accept";
-    }
-
-    if (etherDepositExecJSON.action !== "jam.mint" || !nftErc1155Address) {
-        console.warn(
-            "Ether deposit did not include a valid mint request; treating as simple deposit.",
-        );
-        return "accept";
-    }
-
+console.log(
+    `[comet] ledger backend=${ledger.backendKind} etherPortal=${portals.ether} erc20Portal=${portals.erc20}`,
+);
+if (paymentTokenAddress) {
     console.log(
-        `Processing mint request for jam ${etherDepositExecJSON.jamID}.`,
+        `[comet] payment token=${paymentTokenAddress} decimals=${paymentTokenDecimals}`,
     );
-    const jamToMint = Jam.getJamByID(etherDepositExecJSON.jamID);
+}
+
+const errorMessage = (error) => {
+    if (error instanceof LedgerError) {
+        return `${error.message} (code=${error.code})`;
+    }
+    return error instanceof Error ? error.message : String(error);
+};
+
+function reportJson(rollup, value) {
+    rollup.emitReport(stringToHex(JSON.stringify(value)));
+}
+
+function reportText(rollup, text) {
+    rollup.emitReport(stringToHex(text));
+}
+
+function parseMintExecPayload(payload, asset) {
+    const payloadHex =
+        typeof payload === "string"
+            ? payload
+            : `0x${Buffer.from(payload).toString("hex")}`;
+
+    const execOffsetBytes = asset === "erc20" ? 72 : 52;
+    if (payloadHex.length <= execOffsetBytes * 2 + 2) {
+        return null;
+    }
+
+    try {
+        return JSON.parse(hexToString(slice(payloadHex, execOffsetBytes)));
+    } catch {
+        return null;
+    }
+}
+
+function mintPriceForJam(jam, asset) {
+    return asset === "ether"
+        ? parseEther(String(jam.mintPrice))
+        : parseUnits(String(jam.mintPrice), paymentTokenDecimals);
+}
+
+function balanceForMint(depositor, asset) {
+    if (asset === "ether") {
+        return ledger.getEtherBalance(depositor);
+    }
+    return erc20Wallet.getBalance(paymentTokenAddress, depositor);
+}
+
+function handleJamMint(rollup, depositor, jamID, asset) {
+    console.log(`Processing mint request for jam ${jamID} (${asset}).`);
+    const jamToMint = Jam.getJamByID(jamID);
     if (jamToMint === null) {
-        await outputs.createReport({
-            payload: stringToHex("Jam not found with given ID"),
-        });
-        return "accept";
+        reportText(rollup, "Jam not found with given ID");
+        return true;
     }
 
-    const minterEthBalance = wallet.getBalance(depositor);
-    const jamMintPrice = parseEther(String(jamToMint.mintPrice));
+    if (!nftErc1155Address) {
+        reportText(rollup, "NFT contract address is not configured");
+        return true;
+    }
 
-    if (minterEthBalance < jamMintPrice) {
-        console.log(
-            `Insufficient balance to mint jam ${etherDepositExecJSON.jamID}.`,
+    if (asset === "erc20" && !paymentTokenAddress) {
+        reportText(rollup, "Payment token is not configured");
+        return true;
+    }
+
+    const mintPrice = mintPriceForJam(jamToMint, asset);
+    const balance = balanceForMint(depositor, asset);
+
+    if (balance < mintPrice) {
+        console.log(`Insufficient ${asset} balance to mint jam ${jamID}.`);
+        reportText(
+            rollup,
+            asset === "ether"
+                ? "Insufficient balance to mint. Deposit ether."
+                : "Insufficient balance to mint. Deposit ERC-20 tokens.",
         );
-        await outputs.createReport({
-            payload: stringToHex(
-                "Insufficient balance to mint. Deposit ether.",
-            ),
-        });
-        return "accept";
+        return true;
     }
 
-    console.log(`Jam ${etherDepositExecJSON.jamID} mint approved.`);
+    console.log(`Jam ${jamID} mint approved.`);
     const callData = encodeFunctionData({
         abi: nftContractAbi,
         functionName: "mint",
-        args: [depositor, etherDepositExecJSON.jamID],
+        args: [depositor, jamID],
     });
-    console.log(
-        `Creating mint voucher for jam ${etherDepositExecJSON.jamID}.`,
-    );
 
     try {
-        await outputs.createVoucher({
+        rollup.emitVoucher({
             destination: nftErc1155Address,
-            value: "0x0000000000000000000000000000000000000000000000000000000000000000",
+            value: 0n,
             payload: callData,
         });
     } catch (error) {
         console.error(
-            `Mint voucher creation failed for jam ${etherDepositExecJSON.jamID}: ${errorMessage(error)}`,
+            `Mint voucher creation failed for jam ${jamID}: ${errorMessage(error)}`,
         );
-        await outputs.createReport({
-            payload: stringToHex(
-                `Error creating voucher for minting: ${error.message}`,
-            ),
-        });
-        return "reject";
+        reportText(rollup, `Error creating voucher for minting: ${errorMessage(error)}`);
+        return false;
     }
 
     try {
         Jam.updateCreatorsBalance(
-            etherDepositExecJSON.jamID,
+            jamID,
             depositor,
-            wallet,
+            asset,
+            mintPrice,
+            ledger,
+            erc20Wallet,
+            paymentTokenAddress,
         );
-        jamToMint.handleMintStats(jamMintPrice);
+        jamToMint.handleMintStats(mintPrice);
     } catch (error) {
         console.error(
-            `Mint settlement failed for jam ${etherDepositExecJSON.jamID}: ${errorMessage(error)}`,
+            `Mint settlement failed for jam ${jamID}: ${errorMessage(error)}`,
         );
-        await outputs.createReport({
-            payload: stringToHex(`Error: ${error.message}`),
-        });
+        reportText(rollup, `Error: ${errorMessage(error)}`);
     }
 
-    return "accept";
+    return true;
 }
 
-async function handleAdvance({ metadata, payload }) {
+function handleEtherDeposit(rollup, payload) {
+    console.log("Received ether deposit request.");
     try {
-        const sender = getAddress(metadata.msg_sender);
+        const { sender, value } = ledger.creditEtherDeposit(payload);
+        console.log(`Ether deposit processed: ${value} wei from ${sender}`);
+        reportJson(rollup, {
+            event: "deposit",
+            portal: "ether",
+            sender,
+            value: value.toString(),
+        });
 
-        if (sender === etherPortal) {
-            return handleEtherDeposit({ payload });
+        const mintRequest = parseMintExecPayload(payload, "ether");
+        if (mintRequest?.action === "jam.mint") {
+            return handleJamMint(rollup, sender, mintRequest.jamID, "ether");
         }
 
-        const input = JSON.parse(hexToString(payload));
-        const timestamp = metadata.block_timestamp ?? Date.now();
+        return true;
+    } catch (error) {
+        console.error(`Ether deposit failed: ${errorMessage(error)}`);
+        reportText(rollup, `deposit error: ${errorMessage(error)}`);
+        return false;
+    }
+}
 
-        try {
-            switch (input.action) {
-                case "jam.setNFTAddress":
-                    nftErc1155Address = getAddress(input.address);
-                    console.log("NFT contract address updated.");
-                    break;
-                case "jam.create": {
-                    const newJam = new Jam(
-                        input.name,
-                        input.description,
-                        input.mintPrice,
-                        input.maxEntries,
-                        input.genesisEntry,
-                        sender,
-                        timestamp,
-                    );
-                    console.log(`Jam with ID ${newJam.id} was created.`);
-                    break;
-                }
-                case "jam.append":
-                    try {
-                        const jam = Jam.getJamByID(input.jamID);
-                        if (!jam) {
-                            throw new Error(
-                                `Jam with ID ${input.jamID} not found.`,
-                            );
-                        }
+function handleErc20Deposit(rollup, payload) {
+    console.log("Received ERC-20 deposit request.");
+    try {
+        const { token, sender, amount } = erc20Wallet.creditErc20Deposit(payload);
+        console.log(
+            `ERC-20 deposit processed: ${amount} of ${token} from ${sender}`,
+        );
+        reportJson(rollup, {
+            event: "deposit",
+            portal: "erc20",
+            token,
+            sender,
+            amount: amount.toString(),
+        });
 
-                        Jam.appendToJamByID(
-                            input.jamID,
-                            sender,
-                            input.entry,
-                            timestamp,
-                        );
-                        console.log(`Entry appended to jam ${input.jamID}.`);
-                    } catch (error) {
-                        console.error(
-                            `Appending to jam ${input.jamID} failed: ${errorMessage(error)}`,
-                        );
-                        await outputs.createReport({
-                            payload: stringToHex(`Error: ${error.message}`),
-                        });
-                        return "reject";
-                    }
-                    break;
-                case "eth.withdraw": {
-                    console.log("Received ether withdrawal request.");
-                    const amountToWithdraw = BigInt(input.amount);
-                    try {
-                        const voucher = wallet.withdraw(
-                            sender,
-                            amountToWithdraw,
-                        );
-                        await outputs.createVoucher(
-                            voucherWithPaddedValue(voucher),
-                        );
-                        console.log("Ether withdrawal voucher created.");
-                    } catch (error) {
-                        console.error(
-                            `Ether withdrawal failed: ${errorMessage(error)}`,
-                        );
-                        await outputs.createReport({
-                            payload: stringToHex(
-                                `Error withdrawing ether: ${error.message}`,
-                            ),
-                        });
-                        return "reject";
-                    }
-                    break;
-                }
-                default:
-                    throw new Error("Invalid input action");
-            }
-        } catch (error) {
-            console.error(
-                `Advance action processing failed: ${errorMessage(error)}`,
+        if (
+            paymentTokenAddress &&
+            getAddress(token) !== paymentTokenAddress
+        ) {
+            reportText(rollup, "Unsupported ERC-20 token");
+            return true;
+        }
+
+        const mintRequest = parseMintExecPayload(payload, "erc20");
+        if (mintRequest?.action === "jam.mint") {
+            return handleJamMint(rollup, sender, mintRequest.jamID, "erc20");
+        }
+
+        return true;
+    } catch (error) {
+        console.error(`ERC-20 deposit failed: ${errorMessage(error)}`);
+        reportText(rollup, `deposit error: ${errorMessage(error)}`);
+        return false;
+    }
+}
+
+function handleUserAction(rollup, sender, input) {
+    const timestamp = input.blockTimestamp ?? Date.now();
+
+    switch (input.action) {
+        case "jam.setNFTAddress":
+            nftErc1155Address = getAddress(input.address);
+            console.log("NFT contract address updated.");
+            return true;
+        case "jam.setPaymentToken":
+            paymentTokenAddress = getAddress(input.address);
+            console.log(`Payment token updated to ${paymentTokenAddress}.`);
+            return true;
+        case "jam.create": {
+            new Jam(
+                input.name,
+                input.description,
+                input.mintPrice,
+                input.maxEntries,
+                input.genesisEntry,
+                sender,
+                timestamp,
             );
-            await outputs.createReport({
-                payload: stringToHex(
-                    `Error processing jam action: ${error.message}`,
-                ),
-            });
-            return "reject";
+            console.log(`Jam created by ${sender}.`);
+            return true;
+        }
+        case "jam.append": {
+            try {
+                const jam = Jam.getJamByID(input.jamID);
+                if (!jam) {
+                    throw new Error(`Jam with ID ${input.jamID} not found.`);
+                }
+                Jam.appendToJamByID(
+                    input.jamID,
+                    sender,
+                    input.entry,
+                    timestamp,
+                );
+                console.log(`Entry appended to jam ${input.jamID}.`);
+                return true;
+            } catch (error) {
+                console.error(
+                    `Appending to jam ${input.jamID} failed: ${errorMessage(error)}`,
+                );
+                reportText(rollup, `Error: ${errorMessage(error)}`);
+                return false;
+            }
+        }
+        case "eth.withdraw": {
+            console.log("Received ether withdrawal request.");
+            try {
+                const amount = BigInt(input.amount);
+                ledger.withdrawEther(sender, amount);
+                rollup.emitVoucher({
+                    destination: sender,
+                    value: amount,
+                    payload: "0x",
+                });
+                console.log("Ether withdrawal voucher created.");
+                return true;
+            } catch (error) {
+                console.error(`Ether withdrawal failed: ${errorMessage(error)}`);
+                reportText(rollup, `Error withdrawing ether: ${errorMessage(error)}`);
+                return false;
+            }
+        }
+        case "erc20.withdraw": {
+            console.log("Received ERC-20 withdrawal request.");
+            if (!paymentTokenAddress) {
+                reportText(rollup, "Payment token is not configured");
+                return false;
+            }
+            try {
+                const amount = BigInt(input.amount);
+                const voucher = erc20Wallet.withdraw(
+                    paymentTokenAddress,
+                    sender,
+                    amount,
+                );
+                rollup.emitVoucher(voucher);
+                console.log("ERC-20 withdrawal voucher created.");
+                return true;
+            } catch (error) {
+                console.error(
+                    `ERC-20 withdrawal failed: ${errorMessage(error)}`,
+                );
+                reportText(
+                    rollup,
+                    `Error withdrawing ERC-20: ${errorMessage(error)}`,
+                );
+                return false;
+            }
+        }
+        default:
+            reportText(rollup, "Invalid input action");
+            return false;
+    }
+}
+
+function handleAdvance(request, rollup) {
+    try {
+        const sender = getAddress(request.msgSender);
+        const portal = matchPortal(portals, sender);
+
+        if (portal === "ether") {
+            return handleEtherDeposit(rollup, request.payload);
+        }
+        if (portal === "erc20") {
+            return handleErc20Deposit(rollup, request.payload);
         }
 
-        return "accept";
+        const input = JSON.parse(request.payload.toString("utf8"));
+        input.blockTimestamp = Number(request.blockTimestamp);
+        return handleUserAction(rollup, sender, input);
     } catch (error) {
         console.error(`Advance handler failed: ${errorMessage(error)}`);
-        await outputs.createReport({
-            payload: stringToHex(`Error: ${error.message}`),
-        });
-        return "reject";
+        reportText(rollup, `Error: ${errorMessage(error)}`);
+        return false;
     }
 }
 
-async function handleInspect({ payload }) {
+function handleInspect(request, rollup) {
     try {
-        const decodedPayload = hexToString(payload);
-        const payloadArr = decodedPayload.split("/");
+        const query = request.payload.toString("utf8");
+        const parts = query.split("/");
 
-        switch (payloadArr[0]) {
-            case "alljams": {
-                const lightJams = Jam.getAllJamsLite();
-                try {
-                    await outputs.createReport({
-                        payload: stringToHex(JSON.stringify(lightJams)),
-                    });
-                } catch (error) {
-                    console.error(
-                        `Failed to serialize all jams response: ${errorMessage(error)}`,
-                    );
-                    await outputs.createReport({
-                        payload: stringToHex(`Error: ${error.message}`),
-                    });
-                }
+        switch (parts[0]) {
+            case "alljams":
+                reportJson(rollup, Jam.getAllJamsLite());
                 break;
-            }
             case "jams": {
-                const jamID = payloadArr[1];
-                const jamByID = Jam.getJamByID(Number(jamID));
-                await outputs.createReport({
-                    payload: stringToHex(JSON.stringify(jamByID)),
-                });
+                const jamByID = Jam.getJamByID(Number(parts[1]));
+                reportJson(rollup, jamByID);
                 break;
             }
-            case "openjams": {
-                const openJams = Jam.getJamsByStatusLite("open");
-                await outputs.createReport({
-                    payload: stringToHex(JSON.stringify(openJams)),
-                });
+            case "openjams":
+                reportJson(rollup, Jam.getJamsByStatusLite("open"));
                 break;
-            }
-            case "closedjams": {
-                const closedJams = Jam.getJamsByStatusLite("closed");
-                await outputs.createReport({
-                    payload: stringToHex(JSON.stringify(closedJams)),
-                });
+            case "closedjams":
+                reportJson(rollup, Jam.getJamsByStatusLite("closed"));
                 break;
-            }
             case "user": {
-                const userAddress = getAddress(payloadArr[1]);
-                const creatorJams = Jam.getJamsByCreator(userAddress);
-                const participantJams =
-                    Jam.getJamsByParticipant(userAddress);
-                await outputs.createReport({
-                    payload: stringToHex(
-                        JSON.stringify({
-                            creator: creatorJams,
-                            participant: participantJams,
-                        }),
-                    ),
+                const userAddress = getAddress(parts[1]);
+                reportJson(rollup, {
+                    creator: Jam.getJamsByCreator(userAddress),
+                    participant: Jam.getJamsByParticipant(userAddress),
                 });
                 break;
             }
             case "balance": {
-                const balanceUserAddress = getAddress(payloadArr[1]);
-                const ethBalance = wallet.getBalance(balanceUserAddress);
-                console.log("Returning ether balance.");
-                await outputs.createReport({
-                    payload: stringToHex(String(ethBalance)),
-                });
+                const balanceUserAddress = getAddress(parts[1]);
+                reportText(
+                    rollup,
+                    ledger.getEtherBalance(balanceUserAddress).toString(),
+                );
                 break;
             }
-            case "jamstats": {
-                const allJamStats = Jam.getAllJamsStats();
-                await outputs.createReport({
-                    payload: stringToHex(JSON.stringify(allJamStats)),
-                });
+            case "erc20balance": {
+                const token = getAddress(parts[1]);
+                const balanceUserAddress = getAddress(parts[2]);
+                reportText(
+                    rollup,
+                    erc20Wallet
+                        .getBalance(token, balanceUserAddress)
+                        .toString(),
+                );
                 break;
             }
-            case "nftaddress": {
-                const nftAddress = nftErc1155Address || null;
-                await outputs.createReport({
-                    payload: stringToHex(JSON.stringify({ nftAddress })),
+            case "paymenttoken":
+                reportJson(rollup, {
+                    paymentToken: paymentTokenAddress || null,
+                    decimals: paymentTokenDecimals,
                 });
                 break;
-            }
-            case "nextjamid": {
-                const nextJamId = Jam.getNextJamId();
-                await outputs.createReport({
-                    payload: stringToHex(JSON.stringify({ nextJamId })),
+            case "jamstats":
+                reportJson(rollup, Jam.getAllJamsStats());
+                break;
+            case "nftaddress":
+                reportJson(rollup, {
+                    nftAddress: nftErc1155Address || null,
                 });
                 break;
-            }
+            case "nextjamid":
+                reportJson(rollup, { nextJamId: Jam.getNextJamId() });
+                break;
+            case "health":
+                reportJson(rollup, {
+                    ok: true,
+                    backend: ledger.backendKind,
+                    io: "cmio",
+                    portals,
+                    paymentToken: paymentTokenAddress || null,
+                });
+                break;
             default:
                 throw new Error("Invalid inspect action");
         }
     } catch (error) {
         console.error(`Inspect handler failed: ${errorMessage(error)}`);
-        await outputs.createReport({
-            payload: stringToHex(`Error: ${error.message}`),
-        });
+        reportText(rollup, `Error: ${errorMessage(error)}`);
     }
 }
 
-runFinishLoop({ handleAdvance, handleInspect }).catch((error) => {
+async function main() {
+    const rollup = new Rollup();
+    console.log("[comet] cmio rollup device open");
+
+    await rollup.run({
+        advance(request, r) {
+            const ok = handleAdvance(request, r);
+            flushAccountsDrive();
+            return ok;
+        },
+        inspect(request, r) {
+            handleInspect(request, r);
+            flushAccountsDrive();
+        },
+    });
+}
+
+main().catch((error) => {
     console.error(`Application startup failed: ${errorMessage(error)}`);
     process.exit(1);
 });

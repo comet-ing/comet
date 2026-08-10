@@ -1,3 +1,15 @@
+node_modules
+dist
 .cartesi
-/dist
-/node_modules
+vendor/libcma-binding-node/node_modules
+vendor/libcma-binding-node/build
+vendor/libcma-binding-node/lib
+vendor/libcma-binding-node/examples
+vendor/libcma-binding-node/templates
+contracts
+docs
+*.md
+.env*
+stress-*
+test_*.sh
+yarn.lock

@@ -105,15 +105,35 @@ export default class Jam {
         );
     };
 
-    static updateCreatorsBalance = (jamID, fromAddress, etherWallet) => {
+    static updateCreatorsBalance = (
+        jamID,
+        fromAddress,
+        asset,
+        mintPrice,
+        etherLedger,
+        erc20Ledger,
+        paymentToken,
+    ) => {
         const jam = Jam.getJamByID(jamID);
         const totalParticipants = jam.submittedAddresses.size;
-        const amountPerParticipant =
-            parseEther(String(jam.mintPrice)) / BigInt(totalParticipants);
-        console.log(`Distributing mint proceeds for jam ${jamID}.`);
+        const amountPerParticipant = mintPrice / BigInt(totalParticipants);
+        console.log(`Distributing mint proceeds for jam ${jamID} (${asset}).`);
         for (const toAddress of jam.submittedAddresses) {
             try {
-                etherWallet.transfer(fromAddress, toAddress, amountPerParticipant);
+                if (asset === "ether") {
+                    etherLedger.transferEther(
+                        fromAddress,
+                        toAddress,
+                        amountPerParticipant,
+                    );
+                } else {
+                    erc20Ledger.transfer(
+                        paymentToken,
+                        fromAddress,
+                        toAddress,
+                        amountPerParticipant,
+                    );
+                }
             } catch (error) {
                 console.error(
                     `Failed to transfer mint proceeds for jam ${jamID}: ${error.message}`,

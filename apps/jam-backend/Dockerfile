@@ -1,70 +1,88 @@
 # syntax=docker.io/docker/dockerfile:1
+#
+# Comet jam-backend — riscv64 image with libcma (accounts drive) + @deroll/cmio.
+# Expects vendor/libcma-binding-node (run scripts/vendor-libcma.sh first).
+# CMIO talks to the guest driver directly — no rollup-init HTTP sidecar.
 
-# This enforces that the packages downloaded from the repositories are the same
-# for the defined date, no matter when the image is built.
-ARG APT_UPDATE_SNAPSHOT=20250408T030400Z
+ARG NODE_VERSION=22.14.0
+ARG MACHINE_GUEST_TOOLS_VERSION=0.17.2
+ARG MACHINE_GUEST_TOOLS_SHA256=c077573dbcf0cdc146adf14b480bfe454ca63aa4d3e8408c5487f550a5b77a41
 
-################################################################################
-# riscv64 base stage
-FROM --platform=linux/riscv64 cartesi/node:22.14.0-noble-slim AS base
+FROM --platform=linux/riscv64 cartesi/node:${NODE_VERSION}-noble AS build
 
-ARG APT_UPDATE_SNAPSHOT
 ARG DEBIAN_FRONTEND=noninteractive
 RUN <<EOF
 set -eu
 apt-get update
-apt-get install -y --no-install-recommends ca-certificates curl
-apt-get update --snapshot=${APT_UPDATE_SNAPSHOT}
+apt-get install -y --no-install-recommends \
+  build-essential python3 make g++ g++-14 gcc-14 wget ca-certificates git
+rm -rf /var/lib/apt/lists/*
 EOF
 
-################################################################################
-# build stage: includes resources necessary for installing dependencies
+# machine-asset-tools uses -fhardened (GCC ≥ 14); cartesi/node default is g++ 13.
+ENV CC=gcc-14 CXX=g++-14
 
-# Here the image's platform does not necessarily have to be riscv64.
-# If any needed dependencies rely on native binaries, you must use
-# a riscv64 image such as cartesi/node:20-jammy for the build stage,
-# to ensure that the appropriate binaries will be generated.
-FROM --platform=$BUILDPLATFORM node:22.14.0-bookworm AS build-stage
+WORKDIR /opt/cartesi
+COPY vendor/libcma-binding-node ./libcma
+COPY package.json ./dapp/
+COPY src ./dapp/src
+
+WORKDIR /opt/cartesi/libcma
+RUN npm install --ignore-scripts && npm run build:ts
+RUN bash scripts/build-libcma-riscv64.sh
+ENV LIBCMA_FORCE_REAL=1
+RUN npm run build:native
 
 WORKDIR /opt/cartesi/dapp
-COPY package.json ./
-RUN yarn install
-COPY . .
-RUN yarn build
+RUN node -e "const p=require('./package.json'); p.dependencies['@riseandshaheen/libcma']='file:/opt/cartesi/libcma'; require('fs').writeFileSync('package.json', JSON.stringify(p,null,2));"
+RUN npm install && npm run build
 
-################################################################################
-# runtime stage: produces final image that will be executed
+RUN mkdir -p /opt/cartesi/runtime/libcma /opt/cartesi/runtime/app \
+  && cp -a /opt/cartesi/dapp/dist/. /opt/cartesi/runtime/app/ \
+  && cp -a /opt/cartesi/libcma/lib /opt/cartesi/runtime/libcma/ \
+  && cp -a /opt/cartesi/libcma/package.json /opt/cartesi/runtime/libcma/ \
+  && cp -a /opt/cartesi/libcma/binding.gyp /opt/cartesi/runtime/libcma/ \
+  && mkdir -p /opt/cartesi/runtime/libcma/build/Release \
+  && cp -a /opt/cartesi/libcma/build/Release/*.node /opt/cartesi/runtime/libcma/build/Release/ \
+  && cp -a /opt/cartesi/libcma/node_modules /opt/cartesi/runtime/libcma/ \
+  && mkdir -p /opt/cartesi/runtime/app/node_modules/@riseandshaheen \
+  && mkdir -p /opt/cartesi/runtime/app/node_modules/@deroll \
+  && ln -sfn /opt/cartesi/libcma /opt/cartesi/runtime/app/node_modules/@riseandshaheen/libcma \
+  && cp -a /opt/cartesi/dapp/node_modules/@deroll/cmio /opt/cartesi/runtime/app/node_modules/@deroll/cmio \
+  && cp -a /opt/cartesi/dapp/node_modules/node-gyp-build /opt/cartesi/runtime/app/node_modules/node-gyp-build \
+  && cp -a /opt/cartesi/dapp/node_modules/node-addon-api /opt/cartesi/runtime/app/node_modules/node-addon-api
 
-# Here the image's platform MUST be linux/riscv64.
-# Give preference to small base images, which lead to better start-up
-# performance when loading the Cartesi Machine.
-FROM base
+FROM --platform=linux/riscv64 cartesi/node:${NODE_VERSION}-noble-slim
 
-ARG MACHINE_GUEST_TOOLS_VERSION=0.17.0-test6
+ARG MACHINE_GUEST_TOOLS_VERSION
+ARG MACHINE_GUEST_TOOLS_SHA256
 ARG DEBIAN_FRONTEND=noninteractive
+
+ADD --checksum=sha256:${MACHINE_GUEST_TOOLS_SHA256} \
+  https://github.com/cartesi/machine-guest-tools/releases/download/v${MACHINE_GUEST_TOOLS_VERSION}/machine-guest-tools_riscv64.deb \
+  /tmp/machine-guest-tools_riscv64.deb
+
 RUN <<EOF
 set -e
 apt-get update
-apt-get install -y --no-install-recommends \
-  busybox-static
-
-cd /tmp
-busybox wget https://github.com/cartesi/machine-guest-tools/releases/download/v${MACHINE_GUEST_TOOLS_VERSION}/machine-guest-tools_riscv64.deb
-echo "850ddd259832497d122f05da54f91217852d57dd47c24a02efa66a44843b0f9c8c29cd81d3fa6d0f804d4a0b89466af00e619348dde94f23150cfd0f8bc930c8 /tmp/machine-guest-tools_riscv64.deb" \
-  | sha512sum -c
-apt-get install -y --no-install-recommends \
+apt-get install -y --no-install-recommends libstdc++6 ca-certificates \
   /tmp/machine-guest-tools_riscv64.deb
-rm /tmp/machine-guest-tools_riscv64.deb
-
+rm -f /tmp/machine-guest-tools_riscv64.deb
 rm -rf /var/lib/apt/lists/* /var/log/* /var/cache/*
 EOF
 
 ENV PATH="/opt/cartesi/bin:${PATH}"
-
 WORKDIR /opt/cartesi/dapp
-COPY --from=build-stage /opt/cartesi/dapp/dist .
+COPY --from=build /opt/cartesi/runtime/app /opt/cartesi/dapp
+COPY --from=build /opt/cartesi/runtime/libcma /opt/cartesi/libcma
 
-ENV ROLLUP_HTTP_SERVER_URL="http://127.0.0.1:5004"
+ENV ETHER_PORTAL_ADDRESS="0x8b53327575ac999bdfa8003f4b5134DFF9027516"
+ENV ERC20_PORTAL_ADDRESS="0x59360e68C9Fb0364eDD72B39A1a3b4A5A8aD5dA0"
+ENV LIBCMA_ACCOUNTS_PATH="/dev/pmem1"
+ENV LIBCMA_MAX_ACCOUNTS="4096"
+ENV LIBCMA_MEMORY_LENGTH="4194304"
+ENV LIBCMA_BACKEND="native"
+ENV NODE_PATH="/opt/cartesi/dapp/node_modules"
 
-ENTRYPOINT ["rollup-init"]
+# CMIO — no rollup-init HTTP sidecar.
 CMD ["node", "index.js"]

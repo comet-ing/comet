@@ -1,0 +1,38 @@
+# Cartesi Machine config — Comet jam-backend with libcma accounts drive.
+#
+# Drives:
+#   root     → Dockerfile app image (/dev/pmem0)
+#   accounts → 4 MiB raw flash drive for libcma Ether ledger (/dev/pmem1)
+#
+# accounts_drive_start_index for log2_max_num_of_accounts=L:
+#   start / 2^(5 + log2_leaves_per_account + L)
+# With L=12, leaves=0: start / 2^17 = start / 131072
+
+sdk = "cartesi/sdk:0.12.0-alpha.41"
+
+[machine]
+ram_length = "128Mi"
+use_docker_env = true
+use_docker_workdir = true
+final_hash = true
+
+[drives.root]
+builder = "docker"
+dockerfile = "Dockerfile"
+format = "ext2"
+
+[drives.accounts]
+builder = "empty"
+format = "raw"
+size = 4194304
+mount = false
+user = "dapp"
+
+# Emergency withdrawal. EtherWithdrawalOutputBuilder must be deployed on Anvil
+# before `cartesi run` (or redeploy the app after forge create).
+[withdrawal.config]
+guardian = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266"
+log2_leaves_per_account = 0
+log2_max_num_of_accounts = 12
+accounts_drive_start_index = 309237645312
+withdrawal_output_builder = "0xa85233C63b9Ee964Add6F2cffe00Fd84eb32338f"
